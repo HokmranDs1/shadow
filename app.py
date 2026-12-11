@@ -1,730 +1,878 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-# ربات تبلیغاتی - Render Compatible (Webhook Mode)
-# pip install pyTelegramBotAPI telethon cryptg flask
-
 import os
+import telebot
+import asyncio
 import time
-import shutil
-import sqlite3
-from telebot import TeleBot, types
-from telethon.sync import TelegramClient
-from telethon.errors import (
-    FloodWaitError, ChatWriteForbiddenError,
-    UserBannedInChannelError, ChannelPrivateError,
-    UsernameNotOccupiedError
-)
-from flask import Flask, request
+import smtplib
 import logging
+from datetime import datetime, timedelta
+from email.message import EmailMessage
+from urllib.parse import urlparse, parse_qs
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from telethon.sync import TelegramClient
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import (
+    GetMessagesViewsRequest, ReportRequest, ReportSpamRequest, StartBotRequest
+)
+from telethon.tl.functions.messages import ImportChatInviteRequest
+from telethon import functions
+from telethon.errors import RPCError
+
+logging.getLogger("telethon").setLevel(logging.CRITICAL)
+logging.getLogger("telebot").setLevel(logging.CRITICAL)
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s [%(levelname)s] %(message)s")
 
 # =============== CONFIG ===============
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8736321086:AAFdCJOaxq4yXCtabL89MvRC9nin8BEe2zY")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "7722835349"))
-RENDER_HOSTNAME = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "localhost")
-WEBHOOK_URL = f"https://{RENDER_HOSTNAME}/{BOT_TOKEN}"
-PORT = int(os.environ.get("PORT", "5000"))
+TOKEN = os.environ.get("BOT_TOKEN", "8831122238:AAGQfDxAGiu6cV__1_e9GAzfIMM3zjE1Ejc")
+OWNER_ID = int(os.environ.get("OWNER_ID", "7722835349"))
+PORT = int(os.environ.get("PORT", "10000"))
 
-WALLET_INFO = "💳 شماره کارت: <code>6037991217102775</code>\nبنام: علیرضا منظم"
-PRICE_PER_MESSAGE = 50000
-SESSIONS_DIR = "sessions"
-DB_PATH = "ads_bot.db"
-SEND_DELAY = 3
-DEFAULT_API_ID = 25819499
-DEFAULT_API_HASH = "5d03a36fef9939800be13b7f843e0b12"
+ACCOUNTS_FILE = 'accounts.txt'
+ADMINS_FILE = 'admins.txt'
+EMAILS_FILE = 'emails.txt'
 
-# ========================================
+REPORTS_PER_ACCOUNT = 10
+REPORT_DELAY = 0.5
+SMTP_HOST = "smtp.gmail.com"
+SMTP_PORT = 465
+# =======================================
 
-os.makedirs(SESSIONS_DIR, exist_ok=True)
-bot = TeleBot(BOT_TOKEN, parse_mode="HTML")
-app = Flask(__name__)
+bot = telebot.TeleBot(TOKEN)
+accounts = {}
+admin_accounts = set()
+emails = {}
+command_history = {}
 
-# Logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+email_send_state = {}
 
+RATE_LIMIT_COUNT = 2
+RATE_LIMIT_WINDOW = 2
 
-# =============== DATABASE ===============
-def db():
-    return sqlite3.connect(DB_PATH, check_same_thread=False)
+# -------- Load files --------
+if os.path.exists(ACCOUNTS_FILE):
+    with open(ACCOUNTS_FILE, 'r', encoding='utf-8') as f:
+        for line in f:
+            if line.strip():
+                session_file, api_id, api_hash = line.strip().split(',')
+                accounts[session_file] = {'api_id': api_id, 'api_hash': api_hash}
 
+if os.path.exists(ADMINS_FILE):
+    with open(ADMINS_FILE, 'r', encoding='utf-8') as f:
+        for line in f:
+            if line.strip():
+                admin_accounts.add(int(line.strip()))
 
-def init_db():
-    con = db()
-    cur = con.cursor()
-    
-    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='users'")
-    if not cur.fetchone():
-        cur.execute("""
-            CREATE TABLE users(
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                joined_at INTEGER
-            )
-        """)
-    
-    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='groups'")
-    if not cur.fetchone():
-        cur.execute("""
-            CREATE TABLE groups(
-                chat_id INTEGER PRIMARY KEY,
-                title TEXT
-            )
-        """)
-    
-    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='orders'")
-    if not cur.fetchone():
-        cur.execute("""
-            CREATE TABLE orders(
-                order_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                username TEXT,
-                ad_text TEXT,
-                status TEXT DEFAULT 'pending',
-                created_at INTEGER
-            )
-        """)
-    
-    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'")
-    if not cur.fetchone():
-        cur.execute("""
-            CREATE TABLE sessions(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER,
-                phone TEXT,
-                session_file TEXT,
-                api_id INTEGER,
-                api_hash TEXT,
-                is_active INTEGER DEFAULT 1,
-                UNIQUE(user_id, phone)
-            )
-        """)
-    else:
-        cur.execute("PRAGMA table_info(sessions)")
-        columns = {row[1] for row in cur.fetchall()}
-        
-        if 'session_file' not in columns:
-            cur.execute("ALTER TABLE sessions ADD COLUMN session_file TEXT")
-        if 'api_id' not in columns:
-            cur.execute("ALTER TABLE sessions ADD COLUMN api_id INTEGER")
-        if 'api_hash' not in columns:
-            cur.execute("ALTER TABLE sessions ADD COLUMN api_hash TEXT")
-    
-    con.commit()
-    con.close()
+if os.path.exists(EMAILS_FILE):
+    with open(EMAILS_FILE, 'r', encoding='utf-8') as f:
+        for line in f:
+            if line.strip():
+                email, password = line.strip().split('|', 1)
+                emails[email] = password
 
 
-def add_user(uid, uname):
-    con = db()
-    cur = con.cursor()
-    cur.execute("INSERT OR IGNORE INTO users(user_id, username, joined_at) VALUES (?,?,?)",
-                (uid, uname, int(time.time())))
-    con.commit()
-    con.close()
+def save_admins():
+    with open(ADMINS_FILE, 'w', encoding='utf-8') as f:
+        for admin_id in admin_accounts:
+            f.write(f"{admin_id}\n")
 
 
-def add_group(chat_id, title):
-    con = db()
-    cur = con.cursor()
-    cur.execute("INSERT OR REPLACE INTO groups(chat_id, title) VALUES (?,?)", (chat_id, title))
-    con.commit()
-    con.close()
+def save_emails():
+    with open(EMAILS_FILE, 'w', encoding='utf-8') as f:
+        for email, password in emails.items():
+            f.write(f"{email}|{password}\n")
 
 
-def remove_group(chat_id):
-    con = db()
-    cur = con.cursor()
-    cur.execute("DELETE FROM groups WHERE chat_id=?", (chat_id,))
-    con.commit()
-    con.close()
+# -------- Rate limit --------
+def is_rate_limited(user_id):
+    if user_id == OWNER_ID:
+        return False
+    now = datetime.now()
+    timestamps = command_history.get(user_id, [])
+    timestamps = [t for t in timestamps if now - t < timedelta(seconds=RATE_LIMIT_WINDOW)]
+    command_history[user_id] = timestamps
+    if len(timestamps) >= RATE_LIMIT_COUNT:
+        return True
+    command_history[user_id].append(now)
+    return False
 
 
-def create_order(uid, uname, ad_text):
-    con = db()
-    cur = con.cursor()
-    cur.execute("INSERT INTO orders(user_id, username, ad_text, created_at) VALUES (?,?,?,?)",
-                (uid, uname, ad_text, int(time.time())))
-    con.commit()
-    oid = cur.lastrowid
-    con.close()
-    return oid
+def check_access(func):
+    def wrapper(message):
+        if message.from_user.id != OWNER_ID and message.from_user.id not in admin_accounts:
+            bot.reply_to(message, "⚠️ You do not have access.")
+            return
+        if is_rate_limited(message.from_user.id):
+            bot.reply_to(message, "🚫 Rate limit exceeded. Please wait.")
+            return False
+        return func(message)
+    return wrapper
 
 
-def get_order(oid):
-    con = db()
-    cur = con.cursor()
-    cur.execute("SELECT order_id, user_id, username, ad_text, status FROM orders WHERE order_id=?", (oid,))
-    row = cur.fetchone()
-    con.close()
-    return row
+# -------- Start / Help --------
+@bot.message_handler(commands=['start'])
+def send_welcome(message):
+    bot.reply_to(message,
+        "🤖 Hello! I'm Shadow Reporter Bot.\n"
+        "For subscription contact owner: @Sahelkhon")
 
 
-def set_order_status(oid, status):
-    con = db()
-    cur = con.cursor()
-    cur.execute("UPDATE orders SET status=? WHERE order_id=?", (status, oid))
-    con.commit()
-    con.close()
+@bot.message_handler(commands=['help'])
+@check_access
+def help_command(message):
+    markup = InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        InlineKeyboardButton("➕ Add account", callback_data="add"),
+        InlineKeyboardButton("➖ Remove account", callback_data="remove"),
+        InlineKeyboardButton("📋 List accounts", callback_data="listaccount"),
+        InlineKeyboardButton("➕ Add email", callback_data="addemail"),
+        InlineKeyboardButton("➖ Remove email", callback_data="removeemail"),
+        InlineKeyboardButton("📧 List emails", callback_data="listemail"),
+        InlineKeyboardButton("📧 Send emails", callback_data="sendemail"),
+        InlineKeyboardButton("🚩 Report", callback_data="report"),
+        InlineKeyboardButton("🚫 Spam report", callback_data="spamreport"),
+        InlineKeyboardButton("👁 Boost views", callback_data="view_post"),
+        InlineKeyboardButton("🚷 Block user", callback_data="block"),
+        InlineKeyboardButton("🔗 Join", callback_data="join"),
+        InlineKeyboardButton("🎯 Referral", callback_data="referral"),
+        InlineKeyboardButton("ℹ️ Methods", callback_data="methods")
+    )
+    bot.send_message(message.chat.id, "Please select an option:", reply_markup=markup)
 
 
-def add_session_file(uid, phone, session_file, api_id, api_hash):
-    con = db()
-    cur = con.cursor()
-    cur.execute("""INSERT OR REPLACE INTO sessions
-        (user_id, phone, session_file, api_id, api_hash, is_active)
-        VALUES (?,?,?,?,?,1)""",
-        (uid, phone, session_file, int(api_id), api_hash))
-    con.commit()
-    con.close()
+@bot.callback_query_handler(func=lambda call: True)
+def handle_query(call):
+    responses = {
+        "add": "Send /add to add a new account (session + api_id + api_hash).",
+        "remove": "Send /remove to delete an account.",
+        "listaccount": "Send /listaccounts to see connected accounts.",
+        "addemail": "Send /addemail and follow instructions.",
+        "removeemail": "Send /removeemail to delete an email.",
+        "listemail": "Send /listemails to see connected emails.",
+        "sendemail": "Send /sendemail - bot will ask you step by step.",
+        "report": "Send /report @username, post_id, option (e.g. 72 for scam)",
+        "spamreport": "Send /spamreport @channel, post_id",
+        "view_post": "Send /view_post @channel, post_id",
+        "block": "Send /block @username",
+        "join": "Send /join @username or /join https://t.me/+xxxxxx",
+        "referral": "Send /referral and provide your referral link.",
+        "methods": "Join for methods: https://t.me/+4I_jGUkgzB00Y2Q8"
+    }
+    bot.answer_callback_query(call.id)
+    bot.send_message(call.message.chat.id, responses.get(call.data, "Unknown command."))
 
 
-def get_user_sessions(uid, active_only=True):
-    con = db()
-    cur = con.cursor()
-    if active_only:
-        cur.execute("""SELECT id, phone, session_file, api_id, api_hash, is_active
-                       FROM sessions WHERE user_id=? AND is_active=1""", (uid,))
-    else:
-        cur.execute("""SELECT id, phone, session_file, api_id, api_hash, is_active
-                       FROM sessions WHERE user_id=?""", (uid,))
-    rows = cur.fetchall()
-    con.close()
-    return rows
+# =============== ADMIN MANAGEMENT ===============
+@bot.message_handler(commands=['addadmin'])
+def add_admin(message):
+    if message.from_user.id != OWNER_ID:
+        bot.reply_to(message, "⚠️ Only owner can do this.")
+        return
+    bot.reply_to(message, "Send the numeric user ID to add as admin:")
+    bot.register_next_step_handler(message, process_add_admin)
 
 
-def delete_session_file(sid):
-    con = db()
-    cur = con.cursor()
-    cur.execute("SELECT phone, session_file FROM sessions WHERE id=?", (sid,))
-    row = cur.fetchone()
-    if row:
-        phone, sess_file = row
-        cur.execute("DELETE FROM sessions WHERE id=?", (sid,))
-        con.commit()
-        con.close()
-        if sess_file and os.path.exists(sess_file):
-            try:
-                os.remove(sess_file)
-            except Exception:
-                pass
-        return phone
-    con.close()
-    return None
+def process_add_admin(message):
+    try:
+        new_id = int(message.text.strip())
+        admin_accounts.add(new_id)
+        save_admins()
+        bot.reply_to(message, f"✅ Admin {new_id} added.")
+    except:
+        bot.reply_to(message, "❌ Invalid ID.")
 
 
-init_db()
+@bot.message_handler(commands=['removeadmin'])
+def remove_admin(message):
+    if message.from_user.id != OWNER_ID:
+        bot.reply_to(message, "⚠️ Only owner can do this.")
+        return
+    bot.reply_to(message, f"Current admins:\n" + "\n".join(map(str, admin_accounts)) + "\nSend ID to remove:")
+    bot.register_next_step_handler(message, process_remove_admin)
 
 
-# =============== Telethon Broadcast (SYNC) ===============
-def broadcast_via_telethon(uid, text, message_chat_id, message_id):
-    """ارسال تبلیغ به تمام گروه‌ها و کانال‌ها (Sync) + بروزرسانی لحظه‌ای"""
-    rows = get_user_sessions(uid, active_only=True)
-    if not rows:
-        return 0, 0
-    
+def process_remove_admin(message):
+    try:
+        rid = int(message.text.strip())
+        admin_accounts.remove(rid)
+        save_admins()
+        bot.reply_to(message, f"✅ Admin {rid} removed.")
+    except:
+        bot.reply_to(message, "❌ Invalid or not found.")
+
+
+# =============== ACCOUNT MANAGEMENT ===============
+@bot.message_handler(commands=['listaccounts'])
+@check_access
+def list_accounts(message):
+    if not accounts:
+        bot.reply_to(message, "No accounts connected.")
+        return
+    text = f"📋 Connected accounts ({len(accounts)}):\n" + "\n".join(accounts.keys())
+    bot.reply_to(message, text)
+
+
+@bot.message_handler(commands=['add'])
+@check_access
+def add_account(message):
+    bot.reply_to(message, "Send the session file (as document):")
+    bot.register_next_step_handler(message, get_session_file)
+
+
+def get_session_file(message):
+    if not message.document or not message.document.file_name.endswith('.session'):
+        bot.reply_to(message, "Please send a valid .session file.")
+        return
+    file_name = message.document.file_name
+    file_info = bot.get_file(message.document.file_id)
+    downloaded = bot.download_file(file_info.file_path)
+    with open(file_name, 'wb') as f:
+        f.write(downloaded)
+    bot.reply_to(message, "Send api_id:")
+    bot.register_next_step_handler(message, get_api_id_step, file_name)
+
+
+def get_api_id_step(message, file_name):
+    if not message.text.isdigit():
+        bot.reply_to(message, "api_id must be numeric.")
+        return
+    api_id = message.text.strip()
+    bot.reply_to(message, "Send api_hash:")
+    bot.register_next_step_handler(message, save_account, file_name, api_id)
+
+
+def save_account(message, file_name, api_id):
+    api_hash = message.text.strip()
+    accounts[file_name] = {'api_id': api_id, 'api_hash': api_hash}
+    with open(ACCOUNTS_FILE, 'a', encoding='utf-8') as f:
+        f.write(f"{file_name},{api_id},{api_hash}\n")
+    bot.reply_to(message, f"✅ Account {file_name} added successfully.")
+
+
+@bot.message_handler(commands=['remove'])
+def remove_account(message):
+    if message.from_user.id != OWNER_ID:
+        bot.reply_to(message, "Only owner can remove accounts.")
+        return
+    if not accounts:
+        bot.reply_to(message, "No accounts.")
+        return
+    bot.reply_to(message, "Available accounts:\n" + "\n".join(accounts.keys()) + "\nSend session name to delete:")
+    bot.register_next_step_handler(message, process_remove)
+
+
+def process_remove(message):
+    name = message.text.strip()
+    if name not in accounts:
+        bot.reply_to(message, "Not found.")
+        return
+    if os.path.exists(name):
+        try:
+            os.remove(name)
+        except:
+            pass
+    accounts.pop(name)
+    with open(ACCOUNTS_FILE, 'w', encoding='utf-8') as f:
+        for k, v in accounts.items():
+            f.write(f"{k},{v['api_id']},{v['api_hash']}\n")
+    bot.reply_to(message, f"{name} removed.")
+
+
+# =============== EMAIL MANAGEMENT ===============
+@bot.message_handler(commands=['listemails'])
+@check_access
+def list_emails(message):
+    if not emails:
+        bot.reply_to(message, "No emails connected.")
+        return
+    text = f"📧 Connected emails ({len(emails)}):\n" + "\n".join(emails.keys())
+    bot.reply_to(message, text)
+
+
+@bot.message_handler(commands=['addemail'])
+@check_access
+def add_email(message):
+    msg = bot.send_message(message.chat.id, "📧 Send the email address (e.g. example@gmail.com):")
+    bot.register_next_step_handler(msg, process_add_email_step1)
+
+
+def process_add_email_step1(message):
+    email = (message.text or "").strip()
+    if '@' not in email or '.' not in email:
+        bot.reply_to(message, "❌ Invalid email format.")
+        return
+    if email in emails:
+        bot.reply_to(message, "❌ Email already exists.")
+        return
+    msg = bot.send_message(message.chat.id, "🔑 Send the app password (Google App Password):")
+    bot.register_next_step_handler(msg, process_add_email_step2, email)
+
+
+def process_add_email_step2(message, email):
+    password = (message.text or "").strip()
+    if len(password) < 4:
+        bot.reply_to(message, "❌ Password too short.")
+        return
+    emails[email] = password
+    save_emails()
+    bot.reply_to(message, f"✅ Email {email} added successfully.")
+
+
+@bot.message_handler(commands=['removeemail'])
+def remove_email_cmd(message):
+    if message.from_user.id != OWNER_ID:
+        bot.reply_to(message, "Only owner can remove emails.")
+        return
+    if not emails:
+        bot.reply_to(message, "No emails.")
+        return
+    bot.reply_to(message, "Available emails:\n" + "\n".join(emails.keys()) + "\nSend email to delete:")
+    bot.register_next_step_handler(message, process_remove_email)
+
+
+def process_remove_email(message):
+    email = (message.text or "").strip()
+    if email not in emails:
+        bot.reply_to(message, "Not found.")
+        return
+    emails.pop(email)
+    save_emails()
+    bot.reply_to(message, f"✅ {email} removed.")
+
+
+# =============== EMAIL SENDER ===============
+def send_email_blocking(email_from, password, target, subject, body):
+    try:
+        msg = EmailMessage()
+        msg["From"] = email_from
+        msg["To"] = target
+        msg["Subject"] = subject
+        msg.set_content(body)
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=15) as server:
+            server.login(email_from, password)
+            server.send_message(msg)
+        return True, None
+    except Exception as e:
+        return False, str(e)
+
+
+@bot.message_handler(commands=['sendemail'])
+@check_access
+def send_email_cmd(message):
+    if not emails:
+        bot.reply_to(message, "❌ No emails available. Add some first with /addemail")
+        return
+
+    uid = message.from_user.id
+    email_send_state[uid] = {"step": "waiting_target"}
+    msg = bot.send_message(message.chat.id,
+        "📧 *Send Bulk Email*\n\n"
+        "Step 1/4: Send the *target email address* (e.g. victim@example.com):",
+        parse_mode="Markdown"
+    )
+    bot.register_next_step_handler(msg, process_email_target)
+
+
+def process_email_target(message):
+    uid = message.from_user.id
+    if uid not in email_send_state:
+        return
+    target = (message.text or "").strip()
+    if '@' not in target or '.' not in target:
+        bot.reply_to(message, "❌ Invalid email format. Send /sendemail to restart.")
+        email_send_state.pop(uid, None)
+        return
+
+    email_send_state[uid]["target"] = target
+    email_send_state[uid]["step"] = "waiting_subject"
+    msg = bot.send_message(message.chat.id,
+        f"✅ Target: {target}\n\n"
+        "Step 2/4: Send the *email subject*:")
+    bot.register_next_step_handler(msg, process_email_subject)
+
+
+def process_email_subject(message):
+    uid = message.from_user.id
+    if uid not in email_send_state:
+        return
+    subject = (message.text or "").strip()
+    if not subject:
+        bot.reply_to(message, "❌ Subject cannot be empty. Send /sendemail to restart.")
+        email_send_state.pop(uid, None)
+        return
+
+    email_send_state[uid]["subject"] = subject
+    email_send_state[uid]["step"] = "waiting_body"
+    msg = bot.send_message(message.chat.id,
+        "✅ Subject saved.\n\n"
+        "Step 3/4: Send the *email body*.\n"
+        "(You can send a long message. Press Enter when done.):")
+    bot.register_next_step_handler(msg, process_email_body)
+
+
+def process_email_body(message):
+    uid = message.from_user.id
+    if uid not in email_send_state:
+        return
+    body = message.text or ""
+    if not body.strip():
+        bot.reply_to(message, "❌ Body cannot be empty. Send /sendemail to restart.")
+        email_send_state.pop(uid, None)
+        return
+
+    state = email_send_state[uid]
+    target = state["target"]
+    subject = state["subject"]
+    body_length = len(body)
+
+    msg = bot.send_message(message.chat.id,
+        f"📋 *Confirm sending:*\n\n"
+        f"📨 Target: {target}\n"
+        f"📝 Subject: {subject}\n"
+        f"📄 Body length: {body_length} characters\n"
+        f"📧 Using {len(emails)} sender(s)\n\n"
+        f"Step 4/4: Confirm? Send *'yes'* to send, *'no'* to cancel.")
+    bot.register_next_step_handler(msg, process_email_confirm, body)
+
+
+def process_email_confirm(message, body):
+    uid = message.from_user.id
+    if uid not in email_send_state:
+        return
+    ans = (message.text or "").strip().lower()
+    if ans not in ("yes", "y"):
+        bot.reply_to(message, "🚫 Cancelled.")
+        email_send_state.pop(uid, None)
+        return
+
+    state = email_send_state[uid]
+    target = state["target"]
+    subject = state["subject"]
+    email_send_state.pop(uid, None)
+
+    status_msg = bot.send_message(message.chat.id, "📧 Starting email sending...")
+    asyncio.run(send_bulk_emails(target, subject, body, status_msg))
+
+
+async def send_bulk_emails(target, subject, body, status_msg):
     sent = 0
-    total_dialogs = 0
-    
-    for sid, phone, sess_file, aid, ahash, _ in rows:
-        if not os.path.exists(sess_file):
-            logger.warning(f"⚠️  فایل {sess_file} موجود نیست")
-            continue
-        
+    failed = 0
+    total = len(emails)
+    results = []
+
+    for idx, (email_from, password) in enumerate(emails.items(), start=1):
         try:
-            client = TelegramClient(sess_file, int(aid), ahash)
-            client.start()
-            
-            dialogs = client.get_dialogs()
-            
-            for dialog in dialogs:
-                if dialog.is_group or dialog.is_channel:
-                    total_dialogs += 1
-                    try:
-                        client.send_message(dialog.id, text)
-                        sent += 1
-                        
-                        progress_text = (
-                            f"📤 <b>ارسال تبلیغ...</b>\n\n"
-                            f"✅ {sent} / {total_dialogs} چت\n\n"
-                            f"⏳ درحال پردازش..."
-                        )
-                        try:
-                            bot.edit_message_text(
-                                progress_text,
-                                message_chat_id,
-                                message_id,
-                                parse_mode="HTML"
-                            )
-                        except Exception:
-                            pass
-                        
-                        time.sleep(SEND_DELAY)
-                    except FloodWaitError as e:
-                        time.sleep(e.seconds + 1)
-                        try:
-                            client.send_message(dialog.id, text)
-                            sent += 1
-                            
-                            progress_text = (
-                                f"📤 <b>ارسال تبلیغ...</b>\n\n"
-                                f"✅ {sent} / {total_dialogs} چت\n\n"
-                                f"⏳ درحال پردازش..."
-                            )
-                            try:
-                                bot.edit_message_text(
-                                    progress_text,
-                                    message_chat_id,
-                                    message_id,
-                                    parse_mode="HTML"
-                                )
-                            except Exception:
-                                pass
-                        except Exception:
-                            pass
-                    except (ChatWriteForbiddenError, UserBannedInChannelError,
-                            ChannelPrivateError, UsernameNotOccupiedError):
-                        pass
-                    except Exception:
-                        pass
-            
-            client.disconnect()
-        except Exception as e:
-            logger.error(f"❌ خطا با {phone}: {type(e).__name__}")
-    
-    return sent, total_dialogs
-
-
-# =============== Login Flow ===============
-login_states = {}
-
-
-@bot.message_handler(commands=["login"])
-def cmd_login(message):
-    if message.from_user.id != ADMIN_ID:
-        bot.reply_to(message, "⛔️ فقط ادمین.")
-        return
-    msg = bot.send_message(
-        message.chat.id,
-        "🔐 <b>اتصال اکانت</b>\n\n"
-        "🔹 فایل <code>.session</code> بفرست\n"
-        "🔹 بعد API ID و API Hash رو بفرست"
-    )
-    login_states[message.from_user.id] = {"step": "waiting_file"}
-
-
-@bot.message_handler(content_types=["document"])
-def handle_document(message):
-    uid = message.from_user.id
-    if uid not in login_states or login_states[uid].get("step") != "waiting_file":
-        return
-
-    file_name = message.document.file_name or "session"
-    
-    if not file_name.endswith(".session"):
-        bot.reply_to(message, "❌ فقط فایل `.session` بفرست.")
-        return
-
-    try:
-        bot.send_message(message.chat.id, "⏳ در حال دانلود...")
-        
-        file_info = bot.get_file(message.document.file_id)
-        downloaded = bot.download_file(file_info.file_path)
-        
-        tmp_name = f"temp_{uid}_{int(time.time())}.session"
-        src = os.path.join(SESSIONS_DIR, tmp_name)
-        
-        with open(src, "wb") as f:
-            f.write(downloaded)
-        
-        login_states[uid]["temp_file"] = src
-        login_states[uid]["step"] = "waiting_api_id"
-        
-        bot.send_message(
-            message.chat.id,
-            f"✅ فایل دریافت شد ({len(downloaded)} بایت).\n\n"
-            f"🔢 حالا <b>API ID</b> رو بفرست:"
-        )
-    except Exception as e:
-        logger.error(f"Download error: {type(e).__name__}")
-        bot.send_message(
-            message.chat.id, 
-            "❌ خطا در دانلود"
-        )
-        if uid in login_states:
-            del login_states[uid]
-
-
-@bot.message_handler(func=lambda m: m.from_user.id in login_states
-                     and login_states[m.from_user.id].get("step") in ("waiting_api_id", "waiting_api_hash"))
-def handle_creds(message):
-    uid = message.from_user.id
-    state = login_states[uid]
-    step = state.get("step")
-    text = (message.text or "").strip()
-
-    if step == "waiting_api_id":
-        if not text.isdigit():
-            bot.reply_to(message, "❌ API ID باید عدد باشه:")
-            return
-        state["api_id"] = int(text)
-        state["step"] = "waiting_api_hash"
-        bot.send_message(message.chat.id, "✅ ذخیره شد.\n\n🔑 حالا <b>API Hash</b> رو بفرست:")
-
-    elif step == "waiting_api_hash":
-        api_hash = text
-        if len(api_hash) != 32:
-            bot.reply_to(message, "❌ API Hash باید ۳۲ کاراکتر باشه:")
-            return
-        state["api_hash"] = api_hash
-        finalize_login(uid, message)
-
-
-def finalize_login(uid, message):
-    """تأیید لاگین و اتصال اکانت (SYNC)"""
-    state = login_states[uid]
-    api_id = state["api_id"]
-    api_hash = state["api_hash"]
-    src = state["temp_file"]
-
-    try:
-        client = TelegramClient(src, api_id, api_hash)
-        client.start()
-        
-        if not client.is_user_authorized():
-            client.disconnect()
-            if os.path.exists(src):
-                os.remove(src)
-            if uid in login_states:
-                del login_states[uid]
-            bot.send_message(
-                message.chat.id,
-                "❌ این سشن معتبر نیست\n\n"
-                "💡 یک سشن معتبر ارسال کن"
+            bot.edit_message_text(
+                f"📧 *Sending emails...*\n\n"
+                f"📤 Sent: {sent}\n"
+                f"❌ Failed: {failed}\n"
+                f"🔄 Progress: {idx}/{total}\n"
+                f"📨 Current: {email_from}\n"
+                f"📨 Target: {target}",
+                status_msg.chat.id,
+                status_msg.message_id,
+                parse_mode="Markdown"
             )
-            return
-        
-        me = client.get_me()
-        phone = me.phone or f"id_{me.id}"
-        first_name = me.first_name or "—"
-        user_id = me.id
-        
-        client.disconnect()
-        
-        final_name = f"session_{uid}_{int(time.time())}.session"
-        final_path = os.path.join(SESSIONS_DIR, final_name)
-        shutil.move(src, final_path)
-        
-        add_session_file(uid, phone, final_path, api_id, api_hash)
-        del login_states[uid]
-        
-        bot.send_message(
-            message.chat.id,
-            f"✅ <b>اکانت متصل شد!</b>\n\n"
-            f"📱 <code>{phone}</code>\n"
-            f"👤 {first_name}\n"
-            f"🆔 <code>{user_id}</code>\n\n"
-            f"🎉 حالا آماده‌ای برای ارسال تبلیغات!",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        if os.path.exists(src):
-            try:
-                os.remove(src)
-            except Exception:
-                pass
-        if uid in login_states:
-            del login_states[uid]
-        
-        logger.error(f"Login error: {type(e).__name__}: {e}")
-        
-        bot.send_message(
-            message.chat.id,
-            "❌ خطا در اتصال\n\n"
-            "💡 این موارد چک کن:\n"
-            "✓ API ID/Hash درست باشه\n"
-            "✓ فایل .session معتبر باشه\n"
-            "✓ دوباره سعی کن"
-        )
-
-
-# =============== Account Management ===============
-@bot.message_handler(commands=["sessions"])
-def cmd_sessions(message):
-    if message.from_user.id != ADMIN_ID:
-        bot.reply_to(message, "⛔️ فقط ادمین.")
-        return
-    rows = get_user_sessions(message.from_user.id, active_only=False)
-    if not rows:
-        bot.reply_to(message, "هیچ اکانتی وصل نیست. /login بزن.")
-        return
-    txt = "📱 <b>اکانت‌های متصل:</b>\n\n"
-    kb = types.InlineKeyboardMarkup()
-    for sid, phone, _, _, _, is_active in rows:
-        status = "✅" if is_active else "❌"
-        txt += f"{status} <code>{phone}</code>\n"
-        kb.add(types.InlineKeyboardButton(f"🗑 حذف {phone}", callback_data=f"del_{sid}"))
-    bot.send_message(message.chat.id, txt, parse_mode="HTML", reply_markup=kb)
-
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("del_"))
-def delete_session_cb(call):
-    if call.from_user.id != ADMIN_ID:
-        bot.answer_callback_query(call.id, "⛔️ فقط ادمین.")
-        return
-    sid = int(call.data.split("_")[1])
-    phone = delete_session_file(sid)
-    if phone:
-        bot.answer_callback_query(call.id, f"حذف شد: {phone}")
-        bot.edit_message_text(
-            f"🗑 اکانت <code>{phone}</code> حذف شد.",
-            call.message.chat.id, call.message.message_id, parse_mode="HTML"
-        )
-
-
-# =============== Main Commands ===============
-@bot.message_handler(commands=["start"])
-def cmd_start(message):
-    add_user(message.from_user.id, message.from_user.username or "")
-    bot.send_message(
-        message.chat.id,
-        "👋 به ربات تبلیغات Shadow خوش امدید!\n\n"
-        "📣 /buy - ثبت سفارش تبلیغ\n"
-        "🆘 /support - پشتیبانی"
-    )
-
-
-@bot.my_chat_member_handler()
-def on_bot_status_change(update: types.ChatMemberUpdated):
-    chat = update.chat
-    new_status = update.new_chat_member.status
-    if chat.type in ("group", "supergroup"):
-        if new_status in ("member", "administrator"):
-            add_group(chat.id, chat.title or str(chat.id))
-        elif new_status in ("left", "kicked"):
-            remove_group(chat.id)
-
-
-@bot.message_handler(commands=["buy"])
-def cmd_buy(message):
-    msg = bot.send_message(
-        message.chat.id,
-        f"📝 متن تبلیغ رو بفرست.\n"
-        f"💰 هزینه هر پیام: {PRICE_PER_MESSAGE:,} تومان"
-    )
-    bot.register_next_step_handler(msg, process_ad_text)
-
-
-def process_ad_text(message):
-    if not message.text:
-        bot.send_message(message.chat.id, "❌ لطفا فقط متن بفرست.")
-        return
-    uid = message.from_user.id
-    username = message.from_user.username or message.from_user.first_name or ""
-    order_id = create_order(uid, username, message.text)
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("✅ پرداخت کردم", callback_data=f"paid_{order_id}"))
-    bot.send_message(
-        message.chat.id,
-        f"✅ سفارش <b>#{order_id}</b> ثبت شد.\n\n{WALLET_INFO}\n\nبعد از واریز دکمه رو بزن 👇",
-        reply_markup=kb,
-        parse_mode="HTML"
-    )
-
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("paid_"))
-def on_user_paid(call):
-    order_id = int(call.data.split("_")[1])
-    order = get_order(order_id)
-    if not order:
-        bot.answer_callback_query(call.id, "سفارش پیدا نشد.")
-        return
-    _, user_id, username, ad_text, status = order
-    bot.answer_callback_query(call.id, "به ادمین اطلاع داده شد ⏳")
-    bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
-
-    kb = types.InlineKeyboardMarkup()
-    kb.add(
-        types.InlineKeyboardButton("✅ تایید و ارسال", callback_data=f"approve_{order_id}"),
-        types.InlineKeyboardButton("❌ رد", callback_data=f"reject_{order_id}")
-    )
-    bot.send_message(
-        ADMIN_ID,
-        f"📥 <b>سفارش #{order_id}</b>\n"
-        f"👤 @{username} (ID: <code>{user_id}</code>)\n\n"
-        f"📝 <b>متن تبلیغ:</b>\n{ad_text}",
-        reply_markup=kb,
-        parse_mode="HTML"
-    )
-
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith(("approve_", "reject_")))
-def on_admin_decision(call):
-    if call.from_user.id != ADMIN_ID:
-        bot.answer_callback_query(call.id, "⛔️ فقط ادمین.")
-        return
-    action, oid = call.data.split("_")
-    oid = int(oid)
-    order = get_order(oid)
-    if not order:
-        bot.answer_callback_query(call.id, "سفارش نیست.")
-        return
-    _, user_id, username, ad_text, status = order
-
-    if action == "approve":
-        set_order_status(oid, "approved")
-        
-        progress_msg = bot.send_message(
-            call.message.chat.id, 
-            "📤 <b>ارسال تبلیغ...</b>\n\n✅ 0 / 0 چت\n\n⏳ درحال شروع...",
-            parse_mode="HTML"
-        )
-        
-        sent, total = broadcast_via_telethon(
-            ADMIN_ID, 
-            ad_text,
-            call.message.chat.id,
-            progress_msg.message_id
-        )
-        
-        bot.edit_message_text(
-            f"✅ <b>سفارش #{oid} تایید شد!</b>\n\n"
-            f"📤 ارسال: <b>{sent} / {total}</b> چت",
-            call.message.chat.id, 
-            progress_msg.message_id,
-            parse_mode="HTML"
-        )
-        
-        try:
-            bot.send_message(user_id, f"🎉 تبلیغ شما در {sent} چت ارسال شد!")
-        except Exception:
+        except:
             pass
-    else:
-        set_order_status(oid, "rejected")
-        bot.edit_message_text(f"❌ سفارش #{oid} رد شد.", call.message.chat.id, call.message.message_id)
-        try:
-            bot.send_message(user_id, "❌ سفارش تایید نشد. /support")
-        except Exception:
-            pass
-    bot.answer_callback_query(call.id, "ثبت شد.")
 
-
-@bot.message_handler(commands=["support"])
-def cmd_support(message):
-    msg = bot.send_message(
-        message.chat.id,
-        "🆘 پشتیبانی: <code>@shikh3</code>\n\nپیامت رو بنویس:"
-    )
-    bot.register_next_step_handler(msg, forward_support_message)
-
-
-def forward_support_message(message):
-    if not message.text:
-        bot.send_message(message.chat.id, "❌ لطفا فقط متن بفرست.")
-        return
-    try:
-        bot.send_message(
-            ADMIN_ID,
-            f"🆘 پشتیبانی از "
-            f"@{message.from_user.username or message.from_user.first_name} "
-            f"(ID: <code>{message.from_user.id}</code>):\n\n"
-            f"<blockquote>{message.text}</blockquote>",
-            parse_mode="HTML"
+        loop = asyncio.get_event_loop()
+        ok, error = await loop.run_in_executor(
+            None, send_email_blocking, email_from, password, target, subject, body
         )
-        bot.send_message(message.chat.id, "✅ پیامت ارسال شد. به‌زودی پاسخ میدیم.")
-    except Exception:
-        bot.send_message(message.chat.id, f"❌ خطا در ارسال")
 
+        if ok:
+            sent += 1
+            results.append(f"✅ {email_from}")
+        else:
+            failed += 1
+            results.append(f"❌ {email_from}: {error[:60] if error else 'unknown'}")
 
-@bot.message_handler(commands=["orders"])
-def cmd_orders(message):
-    con = db()
-    cur = con.cursor()
-    if message.from_user.id == ADMIN_ID:
-        cur.execute("SELECT order_id, user_id, username, status, created_at FROM orders ORDER BY order_id DESC LIMIT 20")
-    else:
-        cur.execute("SELECT order_id, user_id, username, status, created_at FROM orders WHERE user_id=? ORDER BY order_id DESC LIMIT 20", (message.from_user.id,))
-    rows = cur.fetchall()
-    con.close()
-    if not rows:
-        bot.reply_to(message, "سفارشی نیست.")
-        return
-    txt = "📊 <b>سفارش‌ها:</b>\n\n"
-    for oid, uid, uname, st, ts in rows:
-        st_emoji = {"pending": "⏳", "approved": "✅", "rejected": "❌"}.get(st, "❓")
-        date = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
-        txt += f"{st_emoji} <b>#{oid}</b> | @{uname} | {date}\n"
-    bot.send_message(message.chat.id, txt, parse_mode="HTML")
+        await asyncio.sleep(1)
 
-
-@bot.message_handler(commands=["stats"])
-def cmd_stats(message):
-    if message.from_user.id != ADMIN_ID:
-        bot.reply_to(message, "⛔️ فقط ادمین.")
-        return
-    con = db()
-    cur = con.cursor()
-    cur.execute("SELECT COUNT(*) FROM users")
-    users = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM orders")
-    orders = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM orders WHERE status='approved'")
-    approved = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM sessions WHERE is_active=1")
-    sessions = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM groups")
-    groups = cur.fetchone()[0]
-    con.close()
-    txt = (
-        "📊 <b>آمار ربات:</b>\n\n"
-        f"👥 کاربران: <b>{users}</b>\n"
-        f"📦 سفارش‌ها: <b>{orders}</b>\n"
-        f"✅ تاییدشده: <b>{approved}</b>\n"
-        f"🔐 اکانت‌های فعال: <b>{sessions}</b>\n"
-        f"📢 گروه‌ها: <b>{groups}</b>"
+    final_text = (
+        f"✅ *Email sending completed!*\n\n"
+        f"📤 Sent: {sent}\n"
+        f"❌ Failed: {failed}\n"
+        f"📨 Target: {target}\n"
+        f"📝 Subject: {subject}\n\n"
+        f"*Details:*\n" + "\n".join(results[:15])
     )
-    bot.send_message(message.chat.id, txt, parse_mode="HTML")
+    if len(results) > 15:
+        final_text += f"\n... and {len(results) - 15} more"
 
-
-# =============== FLASK WEBHOOK ===============
-@app.route(f"/{BOT_TOKEN}", methods=['POST'])
-def webhook():
-    """دریافت آپدیت‌های تلگرام"""
     try:
-        json_data = request.get_json()
-        update = types.Update.de_json(json_data)
-        bot.process_new_updates([update])
-        return "OK", 200
-    except Exception as e:
-        logger.error(f"Webhook error: {e}")
-        return "ERROR", 500
+        bot.edit_message_text(
+            final_text,
+            status_msg.chat.id,
+            status_msg.message_id,
+            parse_mode="Markdown"
+        )
+    except:
+        bot.send_message(status_msg.chat.id, final_text, parse_mode="Markdown")
 
 
-@app.route("/", methods=['GET'])
-def health():
-    """Health check برای Render"""
-    return "🤖 Bot is running!", 200
+# =============== TELETHON FUNCTIONS ===============
+async def block_on_all_accounts(username):
+    results = []
+    for session, info in accounts.items():
+        client = None
+        try:
+            client = TelegramClient(session, int(info['api_id']), info['api_hash'])
+            await client.start()
+            user_entity = await client.get_entity(username)
+            await client(functions.contacts.BlockRequest(user_entity))
+            results.append(f"✅ Blocked {username}: {session}")
+        except Exception as e:
+            results.append(f"❌ {session}: {str(e)[:80]}")
+        finally:
+            if client:
+                try:
+                    await client.disconnect()
+                except:
+                    pass
+    return results
 
 
-def set_webhook():
-    """تنظیم webhook"""
+@bot.message_handler(commands=['block'])
+def block_command(message):
+    if message.from_user.id not in admin_accounts and message.from_user.id != OWNER_ID:
+        bot.reply_to(message, "⚠️ You do not have access.")
+        return
+    if not accounts:
+        bot.reply_to(message, "There are no accounts available to block users.")
+        return
+    bot.reply_to(message, "Send the user target (format: @username):")
+    bot.register_next_step_handler(message, process_block)
+
+
+def process_block(message):
+    target_username = message.text.strip()
+    if not target_username.startswith('@'):
+        bot.reply_to(message, "❌ Username must start with @.")
+        return
+    bot.reply_to(message, "⏳ Processing...")
+    results = asyncio.run(block_on_all_accounts(target_username))
+    bot.send_message(message.chat.id, "\n".join(results) or "No results.")
+
+
+async def do_report(username, post_id, option, sender_id):
+    results = []
+    successful_reports = 0
+    for session, info in accounts.items():
+        client = None
+        try:
+            client = TelegramClient(session, int(info['api_id']), info['api_hash'])
+            await client.start()
+            for _ in range(REPORTS_PER_ACCOUNT):
+                await client(ReportRequest(
+                    peer=username,
+                    id=[post_id],
+                    option=option.encode(),
+                    message="Violation report"
+                ))
+                successful_reports += 1
+                await asyncio.sleep(REPORT_DELAY)
+            results.append(f"✅ {session} ({REPORTS_PER_ACCOUNT} reports)")
+        except Exception as e:
+            results.append(f"❌ {session}: {str(e)[:80]}")
+        finally:
+            if client:
+                try:
+                    await client.disconnect()
+                except:
+                    pass
+
+    report_text = (
+        f"✅ Reports sent!\n"
+        f"📊 Total: {successful_reports}\n"
+        f"📤 Username: {username}\n"
+        f"📄 Post: {post_id}\n\n"
+        f"Details:\n" + "\n".join(results)
+    )
+    bot.send_message(sender_id, report_text)
+
+
+@bot.message_handler(commands=['report'])
+@check_access
+def report_command(message):
+    bot.reply_to(message, "Format: @channel, post_id, option\nExample: @testchannel, 10, 72 (72 = scam)")
+    bot.register_next_step_handler(message, process_report)
+
+
+def process_report(message):
+    parts = [p.strip() for p in message.text.split(',')]
+    if len(parts) != 3 or not parts[0].startswith('@'):
+        bot.reply_to(message, "Invalid format.")
+        return
+    username, post_id_str, option = parts
     try:
-        bot.remove_webhook()
-        logger.info(f"Webhook URL: {WEBHOOK_URL}")
-        bot.set_webhook(url=WEBHOOK_URL)
-        logger.info("✅ Webhook set successfully")
-    except Exception as e:
-        logger.error(f"❌ Webhook setup failed: {e}")
+        post_id = int(post_id_str)
+    except:
+        bot.reply_to(message, "Post ID must be a number.")
+        return
+    bot.reply_to(message, "⏳ Processing...")
+    asyncio.run(do_report(username, post_id, option, message.from_user.id))
 
 
+async def do_spamreport(username, post_id, sender_id):
+    results = []
+    for session, info in accounts.items():
+        client = None
+        try:
+            client = TelegramClient(session, int(info['api_id']), info['api_hash'])
+            await client.start()
+            await client(ReportSpamRequest(peer=username))
+            await client(GetMessagesViewsRequest(peer=username, id=[post_id], increment=True))
+            results.append(f"✅ Spam + view: {session}")
+        except Exception as e:
+            results.append(f"❌ {session}: {str(e)[:80]}")
+        finally:
+            if client:
+                try:
+                    await client.disconnect()
+                except:
+                    pass
+    bot.send_message(sender_id, "✅ Spam reports:\n" + "\n".join(results))
+
+
+@bot.message_handler(commands=['spamreport'])
+@check_access
+def spamreport_command(message):
+    bot.reply_to(message, "Send: @channel, post_id")
+    bot.register_next_step_handler(message, process_spamreport)
+
+
+def process_spamreport(message):
+    parts = [p.strip() for p in message.text.split(',')]
+    if len(parts) != 2 or not parts[0].startswith('@'):
+        bot.reply_to(message, "Invalid format.")
+        return
+    username, post_id_str = parts
+    try:
+        post_id = int(post_id_str)
+    except:
+        bot.reply_to(message, "Invalid post ID.")
+        return
+    bot.reply_to(message, "⏳ Processing...")
+    asyncio.run(do_spamreport(username, post_id, message.from_user.id))
+
+
+async def do_view_post(username, post_id, sender_id):
+    results = []
+    successful_views = 0
+    for session, info in accounts.items():
+        client = None
+        try:
+            client = TelegramClient(session, int(info['api_id']), info['api_hash'])
+            await client.start()
+            await client(GetMessagesViewsRequest(peer=username, id=[post_id], increment=True))
+            successful_views += 1
+            results.append(f"✅ View: {session}")
+            await asyncio.sleep(1)
+        except Exception as e:
+            results.append(f"❌ {session}: {str(e)[:80]}")
+        finally:
+            if client:
+                try:
+                    await client.disconnect()
+                except:
+                    pass
+    bot.send_message(sender_id, f"✅ Views boosted: +{successful_views}\n\n" + "\n".join(results))
+
+
+@bot.message_handler(commands=['view_post'])
+@check_access
+def view_post_command(message):
+    bot.reply_to(message, "Send: @channel, post_id")
+    bot.register_next_step_handler(message, process_view_post)
+
+
+def process_view_post(message):
+    parts = [p.strip() for p in message.text.split(',')]
+    if len(parts) != 2 or not parts[0].startswith('@'):
+        bot.reply_to(message, "Invalid format.")
+        return
+    username, post_id_str = parts
+    try:
+        post_id = int(post_id_str)
+    except:
+        bot.reply_to(message, "Invalid post ID.")
+        return
+    bot.reply_to(message, "⏳ Processing...")
+    asyncio.run(do_view_post(username, post_id, message.from_user.id))
+
+
+async def do_join_normal(username, sender_id):
+    results = []
+    for session, info in accounts.items():
+        client = None
+        try:
+            client = TelegramClient(session, int(info['api_id']), info['api_hash'])
+            await client.start()
+            await client(JoinChannelRequest(channel=username))
+            results.append(f"✅ Joined: {session}")
+        except Exception as e:
+            results.append(f"❌ {session}: {str(e)[:80]}")
+        finally:
+            if client:
+                try:
+                    await client.disconnect()
+                except:
+                    pass
+    bot.send_message(sender_id, "✅ Join:\n" + "\n".join(results))
+
+
+async def do_join_fake(hash_part, sender_id):
+    results = []
+    for session, info in accounts.items():
+        client = None
+        try:
+            client = TelegramClient(session, int(info['api_id']), info['api_hash'])
+            await client.start()
+            await client(ImportChatInviteRequest(hash_part))
+            results.append(f"✅ Fake join: {session}")
+        except Exception as e:
+            results.append(f"❌ {session}: {str(e)[:80]}")
+        finally:
+            if client:
+                try:
+                    await client.disconnect()
+                except:
+                    pass
+    bot.send_message(sender_id, "✅ Fake join:\n" + "\n".join(results))
+
+
+@bot.message_handler(commands=['join'])
+@check_access
+def join_command(message):
+    bot.reply_to(message, "Send username (@username) or private invite link (https://t.me/+xxxx):")
+    bot.register_next_step_handler(message, process_join)
+
+
+def process_join(message):
+    target = message.text.strip()
+    if target.startswith('https://t.me/+'):
+        hash_part = target.split('/')[-1]
+        bot.reply_to(message, "⏳ Processing...")
+        asyncio.run(do_join_fake(hash_part, message.from_user.id))
+    elif target.startswith('@') or (not target.startswith('http') and target):
+        username = target.lstrip('@')
+        bot.reply_to(message, "⏳ Processing...")
+        asyncio.run(do_join_normal(username, message.from_user.id))
+    else:
+        bot.reply_to(message, "❌ Invalid format!")
+
+
+# =============== REFERRAL ===============
+async def do_referral(bot_username, start_param, sender_id):
+    results = []
+    successful = 0
+    total = len(accounts)
+
+    for session, info in accounts.items():
+        client = None
+        try:
+            client = TelegramClient(session, int(info['api_id']), info['api_hash'])
+            await client.start()
+            bot_entity = await client.get_entity(bot_username)
+            await client(StartBotRequest(
+                bot=bot_entity,
+                peer=bot_entity,
+                start_param=start_param
+            ))
+            successful += 1
+            results.append(f"✅ Started: {session}")
+            await asyncio.sleep(1)
+        except Exception as e:
+            results.append(f"❌ {session}: {str(e)[:80]}")
+        finally:
+            if client:
+                try:
+                    await client.disconnect()
+                except:
+                    pass
+
+    bot.send_message(
+        sender_id,
+        f"✅ Referral completed!\n"
+        f"🤖 Bot: @{bot_username}\n"
+        f"🔑 Param: {start_param}\n"
+        f"✅ Success: {successful}/{total}\n\n"
+        + "\n".join(results)
+    )
+
+
+@bot.message_handler(commands=['referral'])
+@check_access
+def referral_command(message):
+    if not accounts:
+        bot.reply_to(message, "❌ No accounts available. Add accounts first with /add")
+        return
+    bot.reply_to(message,
+        "🎯 *Referral Bot Starter*\n\n"
+        "Send your referral link:\n"
+        "Example: https://t.me/ainovum_bot?start=ref_5883954452",
+        parse_mode="Markdown"
+    )
+    bot.register_next_step_handler(message, process_referral)
+
+
+def process_referral(message):
+    link = (message.text or "").strip()
+    parsed = urlparse(link)
+
+    if parsed.netloc not in ('t.me', 'telegram.me'):
+        bot.reply_to(message, "❌ Invalid link. Must be: https://t.me/botname?start=xxx")
+        return
+
+    bot_username = parsed.path.strip('/')
+    if not bot_username:
+        bot.reply_to(message, "❌ Could not extract bot username from link.")
+        return
+
+    params = parse_qs(parsed.query)
+    start_param = params.get('start', [''])[0]
+
+    if not start_param:
+        bot.reply_to(message, "❌ No start parameter found. Link must contain ?start=xxx")
+        return
+
+    bot.reply_to(
+        message,
+        f"⏳ Starting @{bot_username} with {start_param} on all {len(accounts)} account(s)..."
+    )
+    asyncio.run(do_referral(bot_username, start_param, message.from_user.id))
+
+
+# =============== HTTP SERVER (Render Health Check) ===============
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Bot is running!")
+
+    def log_message(self, *args):
+        pass
+
+
+def start_http():
+    server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
+    logging.info(f"HTTP server on port {PORT}")
+    server.serve_forever()
+
+
+# =============== RUN ===============
 if __name__ == "__main__":
-    logger.info("=" * 50)
-    logger.info("🚀 ربات تبلیغاتی (Render Mode - Webhook)")
-    logger.info(f"👤 Admin ID: {ADMIN_ID}")
-    logger.info(f"💰 قیمت هر پیام: {PRICE_PER_MESSAGE:,} تومان")
-    logger.info(f"🌐 Webhook: {WEBHOOK_URL}")
-    logger.info("=" * 50)
-    
-    # تنظیم webhook
-    set_webhook()
-    
-    # اجرای Flask
-    app.run(host="0.0.0.0", port=PORT, debug=False)
+    Thread(target=start_http, daemon=True).start()
+    logging.info("Bot started.")
+    try:
+        bot.polling(none_stop=True, interval=0, timeout=60)
+    except Exception as e:
+        logging.error(f"Polling error: {e}")
+        time.sleep(5)
+        bot.polling(none_stop=True)
